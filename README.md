@@ -25,9 +25,8 @@ SSH terminal rendering includes Pango and DejaVu fonts. VNC, Telnet, Kubernetes,
 SFTP services, recording tools and audio codecs are not configured by the builder.
 Basaltwater's gateway restricts connections and disables transfer channels.
 
-The development checkout on the shared Basaltwater VM is
-`/home/agent/repos/basaltwater-guacamole`; the main integration checkout is
-`/home/agent/repos/infra-tools`. These paths describe that VM, not installer paths.
+Run the package build from the root of this repository. For installer and
+gateway integration, use your checkout of the linked Basaltwater repository.
 
 For a local native build with Docker:
 
