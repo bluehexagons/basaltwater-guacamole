@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '27 6 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -11,53 +13,90 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - architecture: amd64
-            runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      publish: ${{ steps.release.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check builder
         run: python3 -m unittest discover -s tests
+      - name: Select source release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          publish=false
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$(python3 build.py latest-tag --tag "$GITHUB_REF_NAME")
+            publish=true
+          else
+            tag=$(python3 build.py latest-tag)
+            if [[ $GITHUB_REF == refs/heads/main && ( $GITHUB_EVENT_NAME == schedule || $GITHUB_EVENT_NAME == workflow_dispatch ) ]]; then
+              current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+              current=$(python3 build.py latest-tag --tag "$current")
+              if dpkg --compare-versions "${tag#v}" gt "${current#v}"; then
+                publish=true
+              else
+                echo "The current build already covers the latest supported Apache release."
+                exit 0
+              fi
+            fi
+          fi
+          printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
       - name: Build and verify runtime
+        if: steps.release.outputs.tag != ''
         env:
           GUACAMOLE_BUILD_COMMIT: ${{ github.sha }}
+          BUILD_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          python3 build.py container-build
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          python3 build.py container-build --tag "$BUILD_TAG"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.release.outputs.tag != ''
         with:
-          name: guacamole-trixie-${{ matrix.architecture }}
+          name: guacamole-trixie-amd64
           path: dist/*
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.publish == 'true'
     needs: build
     runs-on: ubuntu-24.04
+    concurrency: guacamole-release
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate release tag
-        run: |
-          python3 -c 'import json, os; assert os.environ["GITHUB_REF_NAME"] == "v" + json.load(open("release.json"))["build_version"]'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: guacamole-trixie-*
-          merge-multiple: true
+          name: guacamole-trixie-amd64
           path: dist
       - name: Publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_TAG: ${{ needs.build.outputs.tag }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/*.sha256 --verify-tag \
-            --title "Basaltwater Guacamole $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          if gh release view "$BUILD_TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release $BUILD_TAG already exists."
+            exit 0
+          fi
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag_args=(--verify-tag)
+          else
+            current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            if ! dpkg --compare-versions "${BUILD_TAG#v}" gt "${current#v}"; then
+              echo "A current or newer build is already published."
+              exit 0
+            fi
+            tag_args=(--target "$GITHUB_SHA")
+          fi
+          (cd dist && sha256sum --check --strict ./*.sha256)
+          gh release create "$BUILD_TAG" dist/*.deb dist/*.sha256 "${tag_args[@]}" \
+            --title "Basaltwater Guacamole $BUILD_TAG" --notes-file RELEASE_NOTES.md

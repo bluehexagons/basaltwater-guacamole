@@ -11,20 +11,34 @@ import build
 
 
 class SourceIntegrityTests(unittest.TestCase):
-    def test_download_checks_pinned_digest_and_uses_source_directory(self):
+    def test_download_verifies_detached_signature_against_the_download(self):
         with tempfile.TemporaryDirectory() as directory:
-            response = io.BytesIO(b"untrusted")
-            with patch.object(build.urllib.request, "urlopen", return_value=response) as request:
-                with self.assertRaisesRegex(RuntimeError, "checksum"):
-                    build.download_source("server", Path(directory) / "archive")
-            self.assertIn("/1.6.0/source/guacamole-server-", request.call_args.args[0])
+            root = Path(directory)
+            release = build.Release("v1.12.3-bw1")
+            with patch.object(build, "download", side_effect=["source-digest", "signature-digest"]) as download, \
+                    patch.object(build, "run") as command:
+                digest = build.download_source(release, "server", root / "archive.tar.gz", root / "keys")
+            self.assertEqual(digest, "source-digest")
+            source_url = f"{build.APACHE}/1.12.3/source/guacamole-server-1.12.3.tar.gz"
+            self.assertEqual([call.args[0] for call in download.call_args_list], [source_url, source_url + ".asc"])
+            self.assertEqual(command.call_args.args[-3:], ("--verify", str(root / "archive.tar.asc"), str(root / "archive.tar.gz")))
+            with patch.object(build, "download"), patch.object(build, "run", side_effect=RuntimeError("bad signature")):
+                with self.assertRaisesRegex(RuntimeError, "bad signature"):
+                    build.download_source(release, "server", root / "archive.tar.gz", root / "keys")
+
+    def test_latest_release_sorts_stable_links_numerically(self):
+        index = b'<a href="1.9.1/">old</a><a href="1.10.0/">current</a><a href="1.11.0-RC1/">candidate</a>'
+        with patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(index)):
+            release = build.latest_release()
+        self.assertEqual(release.tag, "v1.10.0-bw1")
+        self.assertEqual(release.filename, "basaltwater-guacamole-runtime-1.10.0-bw1_1.10.0-1+bw1_trixie_amd64.deb")
 
     def test_download_bounds_trickling_peer(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(b"x")):
                 with patch.object(build.time, "monotonic", side_effect=[0, 601]):
                     with self.assertRaisesRegex(RuntimeError, "bounds"):
-                        build.download_source("server", Path(directory) / "archive")
+                        build.download(build.APACHE + "/KEYS", Path(directory) / "archive", 1024)
 
     def test_archive_rejects_paths_and_links(self):
         for name, kind in (("../escape", tarfile.REGTYPE),
@@ -73,7 +87,7 @@ class RuntimeDependencyTests(unittest.TestCase):
                 " (SONAME) [guac-common-svc.so]",
                 "shlibs:Depends=libc6 (>= 2.41), libfreerdp3-3 (>= 3.15.0)"
             ]) as command:
-                depends = build.dependencies(root, release)
+                depends = build.dependencies(root, release, build.PACKAGE)
             self.assertIn("libfreerdp3-3", depends)
             self.assertIn(f"-e{library}", command.call_args.args)
             self.assertIn(f"-e{plugin}", command.call_args.args)
@@ -82,7 +96,7 @@ class RuntimeDependencyTests(unittest.TestCase):
     def test_runtime_smoke_rejects_development_packages_before_running_binaries(self):
         with patch.object(build, "run", return_value="libc6:amd64\nfreerdp3-dev:amd64"):
             with self.assertRaisesRegex(RuntimeError, "build dependencies"):
-                build.smoke()
+                build.smoke(build.Release("v1.12.3-bw1"))
 
     def test_unsupported_architecture_has_no_build_fallback(self):
         for arch in ("arm64", "riscv64"):

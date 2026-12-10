@@ -1,7 +1,7 @@
 # Basaltwater Guacamole binaries
 
 This repository builds an RDP and SSH Apache Guacamole runtime for Basaltwater.
-It tracks pinned Apache source archives rather than maintaining a source fork.
+It builds from Apache's released source archives.
 Basaltwater's authenticated Python gateway and systemd services live in the
 [main repository](https://github.com/bluehexagons/basaltwater).
 
@@ -13,10 +13,13 @@ The package alone does not configure or start services.
 
 ## Build and verification
 
-The release manifest pins both Apache archives by SHA-256. The builder rejects
-unsafe archive entries, enables RDP and SSH terminal support, and derives runtime package
-dependencies using dpkg-shlibdeps. Builds run natively on amd64 in
-Debian containers; no emulation is needed.
+The builder discovers stable releases from Apache's distribution index and
+verifies the detached OpenPGP signatures of both source archives in an isolated
+keyring using the [Guacamole release keys](https://downloads.apache.org/guacamole/KEYS).
+Build metadata records both source hashes. The builder rejects unsafe archive
+entries, enables RDP and SSH terminal support, checks the JavaScript client, and
+derives runtime package dependencies using dpkg-shlibdeps. Builds run natively
+on amd64 in Debian containers.
 
 Each package is then installed into a fresh Debian container. Verification
 checks for missing libraries, confirms that no development packages were
@@ -40,16 +43,16 @@ change binaries, so this is not a promise of bit-for-bit reproducibility.
 
 ## Publishing
 
-Update release.json with reviewed Apache source hashes and a new build/package
-version, then commit and push. After the branch build passes, tag that commit as
-v followed by the build_version and push the tag. Tag CI rebuilds, verifies
-the amd64 runtime, and publishes versioned packages with SHA-256 files. Existing
-releases are never overwritten by the workflow.
+The weekly workflow checks for a new stable Apache Guacamole 1.x release. It
+publishes `vMAJOR.MINOR.PATCH-bw1` after the native build and smoke checks pass.
+Run the workflow manually to check sooner. For a packaging-only rebuild, tag
+the reviewed commit with the next `bw` revision. Tag CI builds and verifies that
+version. The workflow leaves published releases in place.
 
-Before updating Basaltwater, inspect the release run and pin the SHA-256 of the
-downloaded package in its installer. The installer must not trust a mutable
-latest URL or an unpinned checksum downloaded alongside the package. Unsupported
-platforms should fail explicitly rather than compile source on the target.
+Basaltwater selects a release with its GitHub API asset SHA-256 and downloads
+that specific asset. Each new binary build has its own Debian package name so
+the currently active runtime can stay installed through activation and recovery.
+Unsupported platforms fail explicitly.
 Historical arm64 assets are retained in earlier releases; arm64 is unsupported
 and no longer built or tested.
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build and check pinned RDP/SSH Guacamole packages for Debian Trixie."""
+"""Build and check signed RDP/SSH Guacamole releases for Debian Trixie."""
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -17,14 +18,48 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
-SPEC = json.loads((ROOT / "release.json").read_text())
 PACKAGE = "basaltwater-guacamole"
-PREFIX = Path("/opt/basaltwater-guacamole") / SPEC["build_version"]
+APACHE = "https://downloads.apache.org/guacamole"
+APACHE_ARCHIVE = "https://archive.apache.org/dist/guacamole"
+VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
 BUILD_PACKAGES = (
-    "build-essential", "pkg-config", "dpkg-dev", "python3",
+    "build-essential", "pkg-config", "dpkg-dev", "python3", "gpg", "gpg-agent", "nodejs",
     "libcairo2-dev", "libjpeg62-turbo-dev", "libpng-dev", "uuid-dev",
     "libssl-dev", "freerdp3-dev", "libwebp-dev", "libssh2-1-dev", "libpango1.0-dev",
 )
+
+
+@dataclass(frozen=True)
+class Release:
+    tag: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(rf"v{VERSION}-bw[1-9][0-9]{{0,4}}", self.tag) or not self.tag.startswith("v1."):
+            raise ValueError("Expected a stable Guacamole 1.x build tag (vMAJOR.MINOR.PATCH-bwREVISION)")
+
+    @property
+    def build_version(self) -> str:
+        return self.tag[1:]
+
+    @property
+    def upstream_version(self) -> str:
+        return self.build_version.split("-", 1)[0]
+
+    @property
+    def package_version(self) -> str:
+        return self.build_version.replace("-bw", "-1+bw")
+
+    @property
+    def package_name(self) -> str:
+        return f"{PACKAGE}-runtime-{self.build_version}"
+
+    @property
+    def prefix(self) -> Path:
+        return Path("/opt") / PACKAGE / self.build_version
+
+    @property
+    def filename(self) -> str:
+        return f"{self.package_name}_{self.package_version}_trixie_amd64.deb"
 
 
 def run(*args: str, cwd: Path | None = None) -> str:
@@ -42,32 +77,49 @@ def architecture() -> str:
     return arch
 
 
-def filename(arch: str) -> str:
-    return f"{PACKAGE}_{SPEC['package_version']}_trixie_{arch}.deb"
+def download(url: str, target: Path, limit: int) -> str:
+    digest = hashlib.sha256()
+    deadline = time.monotonic() + 600
+    with urllib.request.urlopen(url, timeout=30) as response, target.open("xb") as output:
+        size = 0
+        while chunk := response.read1(1024 * 1024):
+            size += len(chunk)
+            if size > limit or time.monotonic() > deadline:
+                raise RuntimeError("Apache download exceeded its bounds")
+            digest.update(chunk)
+            output.write(chunk)
+    return digest.hexdigest()
 
 
-def download_source(component: str, target: Path) -> None:
-    version = SPEC["upstream_version"]
+def latest_release() -> Release:
+    with tempfile.TemporaryDirectory(prefix="guacamole-index-") as directory:
+        index = Path(directory) / "index.html"
+        download(f"{APACHE}/", index, 256 * 1024)
+        versions = re.findall(rf'href="({VERSION})/"', index.read_text())
+    if not versions:
+        raise RuntimeError("Apache did not list a stable Guacamole release")
+    newest = max(versions, key=lambda version: tuple(map(int, version.split("."))))
+    return Release(f"v{newest}-bw1")
+
+
+def download_source(release: Release, component: str, target: Path, keyring: Path) -> str:
+    version = release.upstream_version
     name = f"guacamole-{component}-{version}.tar.gz"
-    for base in ("https://dlcdn.apache.org/guacamole",
-                 "https://archive.apache.org/dist/guacamole"):
-        digest = hashlib.sha256()
-        deadline = time.monotonic() + 600
+    signature = target.with_suffix(".asc")
+    for base in (APACHE, APACHE_ARCHIVE):
+        url = f"{base}/{version}/source/{name}"
         try:
-            with urllib.request.urlopen(f"{base}/{version}/source/{name}", timeout=30) as response, target.open("wb") as output:
-                size = 0
-                while chunk := response.read1(1024 * 1024):
-                    size += len(chunk)
-                    if size > 32 * 1024 * 1024 or time.monotonic() > deadline:
-                        raise RuntimeError("Source download exceeded its bounds")
-                    digest.update(chunk)
-                    output.write(chunk)
+            digest = download(url, target, 32 * 1024 * 1024)
+            download(f"{url}.asc", signature, 64 * 1024)
             break
-        except OSError:
-            if "archive.apache.org" in base:
+        except urllib.error.HTTPError as error:
+            if base == APACHE_ARCHIVE or error.code != 404:
                 raise
-    if digest.hexdigest() != SPEC["sources"][component]:
-        raise RuntimeError(f"Invalid checksum for {name}")
+            target.unlink(missing_ok=True)
+            signature.unlink(missing_ok=True)
+    run("gpg", "--no-options", "--batch", "--no-auto-key-retrieve", "--homedir", str(keyring),
+        "--verify", str(signature), str(target))
+    return digest
 
 
 def extract_source(archive: Path, destination: Path) -> None:
@@ -92,11 +144,11 @@ def extract_source(archive: Path, destination: Path) -> None:
                 os.utime(target, (member.mtime, member.mtime))
 
 
-def dependencies(work: Path, release: Path) -> str:
+def dependencies(work: Path, release: Path, package: str) -> str:
     debian = work / "debian"
     debian.mkdir()
     (debian / "control").write_text(
-        f"Source: {PACKAGE}\n\nPackage: {PACKAGE}\nArchitecture: any\n"
+        f"Source: {package}\n\nPackage: {package}\nArchitecture: any\n"
         "Description: Basaltwater Guacamole runtime\n"
     )
     binaries = [release / "sbin/guacd"]
@@ -107,11 +159,11 @@ def dependencies(work: Path, release: Path) -> str:
         match = re.search(r"\(SONAME\).*\[(.+)\]", run("readelf", "-d", str(path)))
         if match and ".so." in match[1]:
             name, major = match[1].rsplit(".so.", 1)
-            shlibs.append(f"{name} {major} {PACKAGE}")
+            shlibs.append(f"{name} {major} {package}")
     local = debian / "shlibs.local"
     local.write_text("\n".join(shlibs) + "\n")
     result = run("dpkg-shlibdeps", "-O", f"-l{release / 'lib'}",
-                 f"-L{local}", f"-x{PACKAGE}",
+                 f"-L{local}", f"-x{package}",
                  *(f"-e{path}" for path in binaries), cwd=work)
     depends = result.removeprefix("shlibs:Depends=")
     if not result.startswith("shlibs:Depends=") or not depends or "\n" in depends:
@@ -119,26 +171,33 @@ def dependencies(work: Path, release: Path) -> str:
     return depends
 
 
-def build() -> None:
+def build(spec: Release) -> None:
     if "VERSION_CODENAME=trixie" not in Path("/etc/os-release").read_text():
         raise RuntimeError("Build inside Debian Trixie")
     arch = architecture()
+    prefix = spec.prefix
     with tempfile.TemporaryDirectory(prefix="guacamole-build-") as directory:
         work = Path(directory)
+        keyring = work / "keyring"
+        keyring.mkdir(mode=0o700)
+        keys = work / "KEYS"
+        download(f"{APACHE}/KEYS", keys, 256 * 1024)
+        run("gpg", "--no-options", "--batch", "--homedir", str(keyring), "--import", str(keys))
+        sources = {}
         for component in ("server", "client"):
             archive = work / f"{component}.tar.gz"
-            download_source(component, archive)
+            sources[component] = download_source(spec, component, archive, keyring)
             extract_source(archive, work)
-        server = work / f"guacamole-server-{SPEC['upstream_version']}"
+        server = work / f"guacamole-server-{spec.upstream_version}"
         stage = work / "stage"
-        release = stage / PREFIX.relative_to("/")
+        release = stage / prefix.relative_to("/")
         print(f"Compiling Guacamole for {arch}", flush=True)
-        run("./configure", f"--prefix={PREFIX}", "--with-rdp",
+        run("./configure", f"--prefix={prefix}", "--with-rdp",
             "--without-vnc", "--with-ssh", "--without-telnet", "--with-terminal",
             "--without-pulse", "--without-vorbis", "--without-libavcodec",
             "--without-libavformat", "--without-libavutil", "--without-libswscale",
             "--disable-kubernetes", "--disable-guacenc", "--disable-guaclog",
-            f"--with-freerdp-plugin-dir={PREFIX}/lib/freerdp3",
+            f"--with-freerdp-plugin-dir={prefix}/lib/freerdp3",
             "CFLAGS=-O2 -Wno-error=deprecated-declarations", cwd=server)
         run("make", "-j2", cwd=server)
         run("make", "install", f"DESTDIR={stage}", cwd=server)
@@ -151,7 +210,7 @@ def build() -> None:
         for path in release.rglob("*"):
             if path.suffix in {".a", ".la"}:
                 path.unlink()
-        client = work / f"guacamole-client-{SPEC['upstream_version']}"
+        client = work / f"guacamole-client-{spec.upstream_version}"
         modules = client / "guacamole-common-js/src/main/webapp/modules"
         ordered = [modules / "Namespace.js"]
         ordered.extend(path for path in sorted(modules.glob("*.js"))
@@ -161,11 +220,14 @@ def build() -> None:
         license_js = client / "guacamole-common-js/src/main/webapp/common/license.js"
         (share / "all.js").write_bytes(
             b"\n".join(path.read_bytes() for path in [license_js, *ordered]) + b"\n")
+        run("node", "--check", str(share / "all.js"))
         for component, source in (("server", server), ("client", client)):
             for name in ("LICENSE", "NOTICE"):
                 shutil.copyfile(source / name, share / f"{name}.{component}")
-        depends = dependencies(work, release) + ", fonts-dejavu-core"
-        metadata = {**SPEC, "architecture": arch, "distribution": "trixie",
+        depends = dependencies(work, release, spec.package_name) + ", fonts-dejavu-core"
+        metadata = {"upstream_version": spec.upstream_version, "build_version": spec.build_version,
+                    "package_version": spec.package_version, "sources": sources,
+                    "architecture": arch, "distribution": "trixie",
                     "dependencies": depends,
                     "build_commit": os.environ.get("GUACAMOLE_BUILD_COMMIT", "local")}
         (release / ".basaltwater-release.json").write_text(
@@ -173,7 +235,7 @@ def build() -> None:
         control = stage / "DEBIAN"
         control.mkdir()
         (control / "control").write_text(
-            f"Package: {PACKAGE}\nVersion: {SPEC['package_version']}\n"
+            f"Package: {spec.package_name}\nVersion: {spec.package_version}\n"
             f"Architecture: {arch}\nSection: net\nPriority: optional\n"
             "Maintainer: Basaltwater <maintainers@basaltwater.invalid>\n"
             f"Depends: {depends}\n"
@@ -186,7 +248,7 @@ def build() -> None:
                 run("strip", "--strip-unneeded", str(path))
         output = ROOT / "dist"
         output.mkdir(exist_ok=True)
-        package = output / filename(arch)
+        package = output / spec.filename
         run("dpkg-deb", "--root-owner-group", "--build", str(stage), str(package))
         digest = hashlib.sha256(package.read_bytes()).hexdigest()
         (output / f"{package.name}.sha256").write_text(f"{digest}  {package.name}\n")
@@ -194,26 +256,27 @@ def build() -> None:
               flush=True)
 
 
-def smoke() -> None:
+def smoke(spec: Release) -> None:
     installed = run("dpkg-query", "-W", "-f=${binary:Package}\n").splitlines()
     if any(name.split(":")[0].endswith("-dev") or name == "build-essential"
            for name in installed):
         raise RuntimeError("Runtime image unexpectedly contains build dependencies")
-    binaries = [PREFIX / "sbin/guacd", *(PREFIX / "lib").rglob("*.so*")]
-    env = {**os.environ, "LD_LIBRARY_PATH": str(PREFIX / "lib")}
+    prefix = spec.prefix
+    binaries = [prefix / "sbin/guacd", *(prefix / "lib").rglob("*.so*")]
+    env = {**os.environ, "LD_LIBRARY_PATH": str(prefix / "lib")}
     for path in binaries:
         if path.is_file() and not path.is_symlink():
             result = subprocess.run(["ldd", str(path)], env=env, check=True,
                                     text=True, stdout=subprocess.PIPE)
             if "not found" in result.stdout:
                 raise RuntimeError(f"Missing runtime library: {path}")
-    version = subprocess.run([str(PREFIX / "sbin/guacd"), "-v"], env=env, check=True,
+    version = subprocess.run([str(prefix / "sbin/guacd"), "-v"], env=env, check=True,
                              text=True, stdout=subprocess.PIPE).stdout
-    if SPEC["upstream_version"] not in version:
+    if spec.upstream_version not in version:
         raise RuntimeError(f"Unexpected guacd version: {version}")
     with tempfile.TemporaryDirectory() as directory:
         daemon = subprocess.Popen(
-            [str(PREFIX / "sbin/guacd"), "-f", "-b", "127.0.0.1", "-l", "41822",
+            [str(prefix / "sbin/guacd"), "-f", "-b", "127.0.0.1", "-l", "41822",
              "-L", "error", "-p", str(Path(directory) / "guacd.pid")], env=env)
         try:
             deadline = time.monotonic() + 10
@@ -251,7 +314,7 @@ def smoke() -> None:
     print("Runtime dependency and RDP/SSH handshake checks passed", flush=True)
 
 
-def container_build(engine: str) -> None:
+def container_build(engine: str, spec: Release) -> None:
     images = ("public.ecr.aws/docker/library/debian:trixie-slim",
               "mirror.gcr.io/library/debian:trixie-slim",
               "docker.io/library/debian:trixie-slim")
@@ -269,15 +332,12 @@ def container_build(engine: str) -> None:
         packages = BUILD_PACKAGES if phase == "build" else ("python3",)
         script = (
             "export DEBIAN_FRONTEND=noninteractive\n"
-            "apt-get update -qq\n"
+            "apt-get -o APT::Update::Error-Mode=any update -qq\n"
             f"apt-get install -y --no-install-recommends ca-certificates {' '.join(packages)}\n"
         )
         if phase == "smoke":
-            script += (
-                'arch="$(dpkg --print-architecture)"\n'
-                f'apt-get install -y --no-install-recommends "/src/dist/{filename("$arch")}"\n'
-            )
-        script += f"python3 build.py {phase}\n"
+            script += f'apt-get install -y --no-install-recommends "/src/dist/{spec.filename}"\n'
+        script += f"python3 build.py {phase} --tag {spec.tag}\n"
         try:
             subprocess.run(
                 [engine, "run", "--rm", "--name", name, "--volume", f"{ROOT}:/src",
@@ -291,12 +351,16 @@ def container_build(engine: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "smoke", "container-build"))
+    parser.add_argument("command", choices=("build", "smoke", "container-build", "latest-tag"))
     parser.add_argument("--engine", choices=("docker", "podman"), default="docker")
+    parser.add_argument("--tag", type=Release, help="Select a stable upstream release and Basaltwater revision")
     args = parser.parse_args()
-    if args.command == "container-build":
-        container_build(args.engine)
+    spec = args.tag or latest_release()
+    if args.command == "latest-tag":
+        print(spec.tag)
+    elif args.command == "container-build":
+        container_build(args.engine, spec)
     elif args.command == "build":
-        build()
+        build(spec)
     else:
-        smoke()
+        smoke(spec)
