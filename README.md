@@ -61,7 +61,7 @@ Historical arm64 assets are retained in earlier releases; arm64 is unsupported
 and no longer built or tested.
 
 [Daily monitoring](MONITORING.md) covers upstream releases, security advisories,
-and package download verification in one scheduled task.
+and package download verification in the Basaltwater integration digest.
 
 ## Licensing
 
