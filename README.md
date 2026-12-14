@@ -43,11 +43,13 @@ change binaries, so this is not a promise of bit-for-bit reproducibility.
 
 ## Publishing
 
-The weekly workflow checks for a new stable Apache Guacamole 1.x release. It
-publishes `vMAJOR.MINOR.PATCH-bw1` after the native build and smoke checks pass.
-Run the workflow manually to check sooner. For a packaging-only rebuild, tag
-the reviewed commit with the next `bw` revision. Tag CI builds and verifies that
-version. The workflow leaves published releases in place.
+Run the **Guacamole binaries** workflow manually on `main` to check for a new
+stable Apache Guacamole 1.x release. If a newer release is available, the
+workflow publishes `vMAJOR.MINOR.PATCH-bw1` after the native build and smoke
+checks pass. Pushes to `main` build and verify the latest supported release.
+For a packaging-only rebuild, tag the reviewed commit with the next `bw`
+revision. Tag CI builds, verifies, and publishes that version. The workflow
+leaves published releases in place.
 
 Basaltwater selects a release with its GitHub API asset SHA-256 and downloads
 that specific asset. Each new binary build has its own Debian package name so
