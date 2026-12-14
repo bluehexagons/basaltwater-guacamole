@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -34,9 +38,10 @@ jobs:
           else
             tag=$(python3 build.py latest-tag)
             if [[ $GITHUB_REF == refs/heads/main && $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-              current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-              current=$(python3 build.py latest-tag --tag "$current")
-              if dpkg --compare-versions "${tag#v}" gt "${current#v}"; then
+              current=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+                | python3 build.py latest-published-tag)
+              if [[ -z $current ]] || dpkg --compare-versions "${tag#v}" gt "${current#v}"; then
                 publish=true
               else
                 echo "The current build already covers the latest supported Apache release."
@@ -65,7 +70,9 @@ jobs:
     if: needs.build.outputs.publish == 'true'
     needs: build
     runs-on: ubuntu-24.04
-    concurrency: guacamole-release
+    concurrency:
+      group: guacamole-release
+      queue: max
     permissions:
       contents: write
     steps:
@@ -81,19 +88,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_TAG: ${{ needs.build.outputs.tag }}
         run: |
-          if gh release view "$BUILD_TAG" --json tagName >/dev/null 2>&1; then
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          existing=$(jq -r --arg tag "$BUILD_TAG" '
+            [.[][] | select(.tag_name == $tag)]
+            | if any(.[]; .draft == false) then "published"
+              elif length > 0 then "draft"
+              else "missing" end' <<< "$releases")
+          if [[ $existing == published ]]; then
             echo "Release $BUILD_TAG already exists."
             exit 0
           fi
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            tag_args=(--verify-tag)
-          else
-            current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-            if ! dpkg --compare-versions "${BUILD_TAG#v}" gt "${current#v}"; then
+          if [[ $GITHUB_REF_TYPE != tag ]]; then
+            current=$(jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag_name' <<< "$releases" \
+              | python3 build.py latest-published-tag)
+            if [[ -n $current ]] && ! dpkg --compare-versions "${BUILD_TAG#v}" gt "${current#v}"; then
               echo "A current or newer build is already published."
               exit 0
             fi
-            tag_args=(--target "$GITHUB_SHA")
+          fi
+          if [[ $existing == draft ]]; then
+            echo "A draft for $BUILD_TAG already exists. Review it before retrying publication." >&2
+            exit 1
+          fi
+          build_commit=$(git rev-parse HEAD)
+          tag_ref="refs/tags/$BUILD_TAG"
+          tag_commit=$(git ls-remote origin "$tag_ref" "$tag_ref^{}" | awk -v ref="$tag_ref" '
+            $2 == ref { commit = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : commit) }')
+          if [[ -n $tag_commit ]]; then
+            if [[ $tag_commit != "$build_commit" ]]; then
+              echo "Release tag $BUILD_TAG points to $tag_commit, but CI built $build_commit." >&2
+              exit 1
+            fi
+            tag_args=(--verify-tag)
+          elif [[ $GITHUB_REF_TYPE == tag ]]; then
+            echo "Release tag $BUILD_TAG no longer exists on the remote." >&2
+            exit 1
+          else
+            tag_args=(--target "$build_commit")
           fi
           (cd dist && sha256sum --check --strict ./*.sha256)
           gh release create "$BUILD_TAG" dist/*.deb dist/*.sha256 "${tag_args[@]}" \

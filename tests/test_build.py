@@ -27,11 +27,18 @@ class SourceIntegrityTests(unittest.TestCase):
                     build.download_source(release, "server", root / "archive.tar.gz", root / "keys")
 
     def test_latest_release_sorts_stable_links_numerically(self):
-        index = b'<a href="1.9.1/">old</a><a href="1.10.0/">current</a><a href="1.11.0-RC1/">candidate</a>'
+        index = (b'<a href="1.9.1/">old</a><a href="1.10.0/">current</a>'
+                 b'<a href="1.11.0-RC1/">candidate</a><a href="2.0.0/">unsupported major</a>')
         with patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(index)):
             release = build.latest_release()
         self.assertEqual(release.tag, "v1.10.0-bw1")
         self.assertEqual(release.filename, "basaltwater-guacamole-runtime-1.10.0-bw1_1.10.0-1+bw1_trixie_amd64.deb")
+
+    def test_latest_published_tag_selects_the_highest_supported_build(self):
+        tags = ["v1.10.0-bw2", "v1.9.9-bw20", "v1.10.0-bw10", "v1.11.0-rc1", "v2.0.0-bw1"]
+        self.assertEqual(build.latest_published_tag(tags), "v1.10.0-bw10")
+        self.assertEqual(build.latest_published_tag(tags[-2:]), "")
+        self.assertEqual(build.latest_published_tag([]), "")
 
     def test_download_bounds_trickling_peer(self):
         with tempfile.TemporaryDirectory() as directory:

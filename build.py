@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -21,7 +23,8 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = "basaltwater-guacamole"
 APACHE = "https://downloads.apache.org/guacamole"
 APACHE_ARCHIVE = "https://archive.apache.org/dist/guacamole"
-VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
+UPSTREAM_VERSION = r"1(?:\.(?:0|[1-9][0-9]{0,4})){2}"
+BUILD_TAG = re.compile(rf"v{UPSTREAM_VERSION}-bw[1-9][0-9]{{0,4}}")
 BUILD_PACKAGES = (
     "build-essential", "pkg-config", "dpkg-dev", "python3", "gpg", "gpg-agent", "nodejs",
     "libcairo2-dev", "libjpeg62-turbo-dev", "libpng-dev", "uuid-dev",
@@ -34,7 +37,7 @@ class Release:
     tag: str
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(rf"v{VERSION}-bw[1-9][0-9]{{0,4}}", self.tag) or not self.tag.startswith("v1."):
+        if not BUILD_TAG.fullmatch(self.tag):
             raise ValueError("Expected a stable Guacamole 1.x build tag (vMAJOR.MINOR.PATCH-bwREVISION)")
 
     @property
@@ -44,6 +47,10 @@ class Release:
     @property
     def upstream_version(self) -> str:
         return self.build_version.split("-", 1)[0]
+
+    @property
+    def order(self) -> tuple[int, ...]:
+        return tuple(map(int, self.build_version.replace("-bw", ".").split(".")))
 
     @property
     def package_version(self) -> str:
@@ -91,15 +98,20 @@ def download(url: str, target: Path, limit: int) -> str:
     return digest.hexdigest()
 
 
+def latest_published_tag(tags: Iterable[str]) -> str:
+    releases = (Release(tag) for tag in tags if BUILD_TAG.fullmatch(tag))
+    newest = max(releases, key=lambda release: release.order, default=None)
+    return newest.tag if newest else ""
+
+
 def latest_release() -> Release:
     with tempfile.TemporaryDirectory(prefix="guacamole-index-") as directory:
         index = Path(directory) / "index.html"
         download(f"{APACHE}/", index, 256 * 1024)
-        versions = re.findall(rf'href="({VERSION})/"', index.read_text())
+        versions = re.findall(rf'href="({UPSTREAM_VERSION})/"', index.read_text())
     if not versions:
-        raise RuntimeError("Apache did not list a stable Guacamole release")
-    newest = max(versions, key=lambda version: tuple(map(int, version.split("."))))
-    return Release(f"v{newest}-bw1")
+        raise RuntimeError("Apache did not list a stable Guacamole 1.x release")
+    return max((Release(f"v{version}-bw1") for version in versions), key=lambda release: release.order)
 
 
 def download_source(release: Release, component: str, target: Path, keyring: Path) -> str:
@@ -351,10 +363,13 @@ def container_build(engine: str, spec: Release) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "smoke", "container-build", "latest-tag"))
+    parser.add_argument("command", choices=("build", "smoke", "container-build", "latest-tag", "latest-published-tag"))
     parser.add_argument("--engine", choices=("docker", "podman"), default="docker")
     parser.add_argument("--tag", type=Release, help="Select a stable upstream release and Basaltwater revision")
     args = parser.parse_args()
+    if args.command == "latest-published-tag":
+        print(latest_published_tag(sys.stdin.read().splitlines()))
+        sys.exit()
     spec = args.tag or latest_release()
     if args.command == "latest-tag":
         print(spec.tag)
