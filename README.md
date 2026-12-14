@@ -60,6 +60,9 @@ Unsupported platforms fail explicitly.
 Historical arm64 assets are retained in earlier releases; arm64 is unsupported
 and no longer built or tested.
 
+[Daily monitoring](MONITORING.md) covers upstream releases, security advisories,
+and package download verification in one scheduled task.
+
 ## Licensing
 
 The build tooling is licensed under Apache License 2.0. The upstream runtime
