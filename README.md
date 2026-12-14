@@ -49,8 +49,9 @@ workflow publishes `vMAJOR.MINOR.PATCH-bw1` after the native build and smoke
 checks pass. Pushes to `main` build and verify the latest supported release.
 For a packaging-only rebuild, tag the reviewed commit with the next `bw`
 revision. Tag CI builds, verifies, and publishes that version. The workflow
-leaves published releases in place. If a draft already uses the intended tag,
-review that draft before retrying the release job.
+checks the package metadata and compares the package SHA-256 with the build job's
+result before publishing. It leaves published releases in place. If a draft
+already uses the intended tag, review that draft before retrying the release job.
 
 Basaltwater selects a release with its GitHub API asset SHA-256 and downloads
 that specific asset. Each new binary build has its own Debian package name so

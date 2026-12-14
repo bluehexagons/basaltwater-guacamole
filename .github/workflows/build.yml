@@ -20,6 +20,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       publish: ${{ steps.release.outputs.publish }}
+      checksum: ${{ steps.runtime.outputs.checksum }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,18 +53,24 @@ jobs:
           printf 'tag=%s\npublish=%s\n' "$tag" "$publish" >> "$GITHUB_OUTPUT"
       - name: Build and verify runtime
         if: steps.release.outputs.tag != ''
+        id: runtime
         env:
-          GUACAMOLE_BUILD_COMMIT: ${{ github.sha }}
           BUILD_TAG: ${{ steps.release.outputs.tag }}
         run: |
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
-          export SOURCE_DATE_EPOCH
+          GUACAMOLE_BUILD_COMMIT=$(git rev-parse HEAD)
+          export SOURCE_DATE_EPOCH GUACAMOLE_BUILD_COMMIT
           python3 build.py container-build --tag "$BUILD_TAG"
+          checksum=$(python3 build.py verify-artifact --tag "$BUILD_TAG")
+          read -r _ filename <<< "$checksum"
+          printf 'checksum=%s\nfilename=%s\n' "$checksum" "$filename" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.release.outputs.tag != ''
         with:
           name: guacamole-trixie-amd64
-          path: dist/*
+          path: |
+            dist/${{ steps.runtime.outputs.filename }}
+            dist/${{ steps.runtime.outputs.filename }}.sha256
           if-no-files-found: error
 
   release:
@@ -87,6 +94,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_TAG: ${{ needs.build.outputs.tag }}
+          BUILD_CHECKSUM: ${{ needs.build.outputs.checksum }}
         run: |
           releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
           existing=$(jq -r --arg tag "$BUILD_TAG" '
@@ -128,6 +136,11 @@ jobs:
           else
             tag_args=(--target "$build_commit")
           fi
-          (cd dist && sha256sum --check --strict ./*.sha256)
-          gh release create "$BUILD_TAG" dist/*.deb dist/*.sha256 "${tag_args[@]}" \
+          checksum=$(python3 build.py verify-artifact --tag "$BUILD_TAG")
+          if [[ $checksum != "$BUILD_CHECKSUM" ]]; then
+            echo "Release package does not match the verified build." >&2
+            exit 1
+          fi
+          read -r _ filename <<< "$checksum"
+          gh release create "$BUILD_TAG" "dist/$filename" "dist/$filename.sha256" "${tag_args[@]}" \
             --title "Basaltwater Guacamole $BUILD_TAG" --notes-file RELEASE_NOTES.md

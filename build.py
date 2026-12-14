@@ -84,6 +84,24 @@ def architecture() -> str:
     return arch
 
 
+def package_checksum(package: Path) -> str:
+    with package.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return f"{digest}  {package.name}"
+
+
+def verify_artifact(spec: Release, directory: Path) -> str:
+    package = directory / spec.filename
+    checksum = package_checksum(package)
+    if (directory / f"{package.name}.sha256").read_text() != f"{checksum}\n":
+        raise RuntimeError(f"Invalid checksum for {package.name}")
+    fields = run("dpkg-deb", "--show", "--showformat=${Package}\\n${Version}\\n${Architecture}\\n",
+                 str(package)).splitlines()
+    if fields != [spec.package_name, spec.package_version, "amd64"]:
+        raise RuntimeError(f"Unexpected Debian package metadata for {package.name}: {fields!r}")
+    return checksum
+
+
 def download(url: str, target: Path, limit: int) -> str:
     digest = hashlib.sha256()
     deadline = time.monotonic() + 600
@@ -262,8 +280,9 @@ def build(spec: Release) -> None:
         output.mkdir(exist_ok=True)
         package = output / spec.filename
         run("dpkg-deb", "--root-owner-group", "--build", str(stage), str(package))
-        digest = hashlib.sha256(package.read_bytes()).hexdigest()
-        (output / f"{package.name}.sha256").write_text(f"{digest}  {package.name}\n")
+        checksum = package_checksum(package)
+        (output / f"{package.name}.sha256").write_text(f"{checksum}\n")
+        digest = checksum.split()[0]
         print(json.dumps({"file": package.name, "sha256": digest, "depends": depends}),
               flush=True)
 
@@ -363,7 +382,9 @@ def container_build(engine: str, spec: Release) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("build", "smoke", "container-build", "latest-tag", "latest-published-tag"))
+    parser.add_argument("command", choices=(
+        "build", "smoke", "container-build", "latest-tag", "latest-published-tag", "verify-artifact",
+    ))
     parser.add_argument("--engine", choices=("docker", "podman"), default="docker")
     parser.add_argument("--tag", type=Release, help="Select a stable upstream release and Basaltwater revision")
     args = parser.parse_args()
@@ -373,6 +394,8 @@ if __name__ == "__main__":
     spec = args.tag or latest_release()
     if args.command == "latest-tag":
         print(spec.tag)
+    elif args.command == "verify-artifact":
+        print(verify_artifact(spec, ROOT / "dist"))
     elif args.command == "container-build":
         container_build(args.engine, spec)
     elif args.command == "build":

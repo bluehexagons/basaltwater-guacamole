@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 from pathlib import Path
 import tarfile
@@ -75,6 +76,32 @@ class SourceIntegrityTests(unittest.TestCase):
             info = (root / "source/server/configure").stat()
             self.assertEqual(info.st_mtime, 1000)
             self.assertEqual(info.st_mode & 0o777, 0o755)
+
+
+class ReleaseArtifactTests(unittest.TestCase):
+    def test_verifies_only_the_package_for_the_selected_tag(self):
+        spec = build.Release("v1.12.3-bw1")
+        package_bytes = b"package fixture"
+        digest = hashlib.sha256(package_bytes).hexdigest()
+        metadata = f"{spec.package_name}\n{spec.package_version}\namd64"
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            package = dist / spec.filename
+            package.write_bytes(package_bytes)
+            (dist / "older.deb").write_bytes(b"different package")
+            checksum_path = dist / f"{spec.filename}.sha256"
+            checksum = f"{digest}  {spec.filename}"
+            checksum_path.write_text(f"{checksum}\n")
+            with patch.object(build, "run", return_value=metadata) as command:
+                self.assertEqual(build.verify_artifact(spec, dist), checksum)
+                self.assertEqual(command.call_args.args[-1], str(package))
+            with patch.object(build, "run", return_value=metadata.replace("amd64", "arm64")):
+                with self.assertRaisesRegex(RuntimeError, "Unexpected Debian package metadata"):
+                    build.verify_artifact(spec, dist)
+            for invalid_checksum in (f"{digest}  older.deb\n", f"{'0' * 64}  {spec.filename}\n"):
+                checksum_path.write_text(invalid_checksum)
+                with self.assertRaisesRegex(RuntimeError, "Invalid checksum"):
+                    build.verify_artifact(spec, dist)
 
 
 class RuntimeDependencyTests(unittest.TestCase):
