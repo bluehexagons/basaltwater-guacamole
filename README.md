@@ -21,6 +21,13 @@ entries, enables RDP and SSH terminal support, checks the JavaScript client, and
 derives runtime package dependencies using dpkg-shlibdeps. Builds run natively
 on amd64 in Debian containers.
 
+Starting with `v1.6.0-bw4`, Guacamole 1.6.0 builds apply the
+[upstream FreeRDP compatibility fix](https://github.com/apache/guacamole-server/pull/713)
+after verifying the Apache source archives. This moves graphics initialization
+to the post-connect callback while retaining the 1.6.0 channel setup. Package
+metadata records the backport's SHA-256 alongside the source archive hashes.
+Guacamole 1.6.1 and later build from their own upstream sources.
+
 Each package is then installed into a fresh Debian container. Verification
 checks for missing libraries, confirms that no development packages were
 installed, and exercises the native daemon's RDP and SSH protocol negotiation.
@@ -44,9 +51,10 @@ change binaries, so this is not a promise of bit-for-bit reproducibility.
 ## Publishing
 
 Run the **Guacamole binaries** workflow manually on `main` to check for a new
-stable Apache Guacamole 1.x release. If a newer release is available, the
-workflow publishes `vMAJOR.MINOR.PATCH-bw1` after the native build and smoke
-checks pass. Pushes to `main` build and verify the latest supported release.
+stable Apache Guacamole 1.x release or a packaging revision selected by the
+builder. The workflow publishes a newer build after the native build and smoke
+checks pass. New Apache releases start at `vMAJOR.MINOR.PATCH-bw1`. Pushes to
+`main` build and verify the latest supported release.
 For a packaging-only rebuild, tag the reviewed commit with the next `bw`
 revision. Tag CI builds, verifies, and publishes that version. The workflow
 checks the package metadata and compares the package SHA-256 with the build job's

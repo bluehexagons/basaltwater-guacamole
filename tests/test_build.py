@@ -41,6 +41,28 @@ class SourceIntegrityTests(unittest.TestCase):
         self.assertEqual(build.latest_published_tag(tags[-2:]), "")
         self.assertEqual(build.latest_published_tag([]), "")
 
+    def test_latest_release_selects_the_packaging_backport_until_apache_releases_a_fix(self):
+        for index, expected in (
+            (b'<a href="1.6.0/">current</a>', "v1.6.0-bw4"),
+            (b'<a href="1.6.0/">old</a><a href="1.6.1/">current</a>', "v1.6.1-bw1"),
+        ):
+            with self.subTest(expected=expected):
+                with patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(index)):
+                    self.assertEqual(build.latest_release().tag, expected)
+
+    def test_applies_and_records_the_backport_only_for_affected_new_builds(self):
+        server = Path("/fixture/server")
+        with patch.object(build, "run") as command:
+            self.assertEqual(build.apply_server_patches(build.Release("v1.6.0-bw3"), server), {})
+            self.assertEqual(build.apply_server_patches(build.Release("v1.6.1-bw1"), server), {})
+            command.assert_not_called()
+            for tag in ("v1.6.0-bw4", "v1.6.0-bw10"):
+                patch_file = build.FREERDP_BACKPORT_PATCH
+                result = build.apply_server_patches(build.Release(tag), server)
+                self.assertEqual(result, {patch_file.name: hashlib.sha256(patch_file.read_bytes()).hexdigest()})
+                command.assert_called_with("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
+                                           str(patch_file), cwd=server)
+
     def test_download_bounds_trickling_peer(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(b"x")):

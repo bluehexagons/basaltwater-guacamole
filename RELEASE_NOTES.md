@@ -5,6 +5,11 @@ and records both source SHA-256 digests in the package. The release job checks
 the Debian package metadata and verifies that the published package matches the
 artifact from the runtime-tested build.
 
+Guacamole 1.6.0 packages from `bw4` include the
+[upstream FreeRDP graphics initialization fix](https://github.com/apache/guacamole-server/pull/713)
+for compatibility with newer FreeRDP 3 libraries. The package records the
+backport's digest in its build metadata. Debian continues to supply FreeRDP.
+
 Includes the native SSH client, terminal renderer and DejaVu fonts for browser shell
 access. Runtime smoke checks negotiate both RDP and SSH, including SSH host
 key pinning support. Authentication and fixed local destinations remain the

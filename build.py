@@ -25,8 +25,10 @@ APACHE = "https://downloads.apache.org/guacamole"
 APACHE_ARCHIVE = "https://archive.apache.org/dist/guacamole"
 UPSTREAM_VERSION = r"1(?:\.(?:0|[1-9][0-9]{0,4})){2}"
 BUILD_TAG = re.compile(rf"v{UPSTREAM_VERSION}-bw[1-9][0-9]{{0,4}}")
+FREERDP_BACKPORT_TAG = "v1.6.0-bw4"
+FREERDP_BACKPORT_PATCH = ROOT / "patches/guacamole-1.6.0-freerdp-post-connect.patch"
 BUILD_PACKAGES = (
-    "build-essential", "pkg-config", "dpkg-dev", "python3", "gpg", "gpg-agent", "nodejs",
+    "build-essential", "pkg-config", "dpkg-dev", "patch", "python3", "gpg", "gpg-agent", "nodejs",
     "libcairo2-dev", "libjpeg62-turbo-dev", "libpng-dev", "uuid-dev",
     "libssl-dev", "freerdp3-dev", "libwebp-dev", "libssh2-1-dev", "libpango1.0-dev",
 )
@@ -129,7 +131,9 @@ def latest_release() -> Release:
         versions = re.findall(rf'href="({UPSTREAM_VERSION})/"', index.read_text())
     if not versions:
         raise RuntimeError("Apache did not list a stable Guacamole 1.x release")
-    return max((Release(f"v{version}-bw1") for version in versions), key=lambda release: release.order)
+    backport = Release(FREERDP_BACKPORT_TAG)
+    return max((backport if version == backport.upstream_version else Release(f"v{version}-bw1")
+                for version in versions), key=lambda release: release.order)
 
 
 def download_source(release: Release, component: str, target: Path, keyring: Path) -> str:
@@ -201,6 +205,16 @@ def dependencies(work: Path, release: Path, package: str) -> str:
     return depends
 
 
+def apply_server_patches(spec: Release, server: Path) -> dict[str, str]:
+    backport = Release(FREERDP_BACKPORT_TAG)
+    if spec.upstream_version != backport.upstream_version or spec.order < backport.order:
+        return {}
+    patch = FREERDP_BACKPORT_PATCH
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", str(patch), cwd=server)
+    return {patch.name: digest}
+
+
 def build(spec: Release) -> None:
     if "VERSION_CODENAME=trixie" not in Path("/etc/os-release").read_text():
         raise RuntimeError("Build inside Debian Trixie")
@@ -219,6 +233,7 @@ def build(spec: Release) -> None:
             sources[component] = download_source(spec, component, archive, keyring)
             extract_source(archive, work)
         server = work / f"guacamole-server-{spec.upstream_version}"
+        patches = apply_server_patches(spec, server)
         stage = work / "stage"
         release = stage / prefix.relative_to("/")
         print(f"Compiling Guacamole for {arch}", flush=True)
@@ -260,6 +275,8 @@ def build(spec: Release) -> None:
                     "architecture": arch, "distribution": "trixie",
                     "dependencies": depends,
                     "build_commit": os.environ.get("GUACAMOLE_BUILD_COMMIT", "local")}
+        if patches:
+            metadata["patches"] = patches
         (release / ".basaltwater-release.json").write_text(
             json.dumps(metadata, sort_keys=True) + "\n")
         control = stage / "DEBIAN"
